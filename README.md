@@ -32,7 +32,7 @@ The plugin has a Node dependency, so run `npm install` once in the plugin direct
 
 ```lua
 {
-  'your-name/scratchmath',            -- or dir = '/path/to/scratchmath'
+  'briansalehi/scratchmath',           -- or dir = '/path/to/scratchmath'
   build = 'npm install',
   opts = {},                          -- see Configuration
 }
@@ -41,7 +41,7 @@ The plugin has a Node dependency, so run `npm install` once in the plugin direct
 **Native packages** (no plugin manager)
 
 ```sh
-git clone <repo-url> ~/.local/share/nvim/site/pack/dev/start/scratchmath
+git clone https://github.com/briansalehi/scratchmath.git ~/.local/share/nvim/site/pack/dev/start/scratchmath
 cd ~/.local/share/nvim/site/pack/dev/start/scratchmath && npm install
 ```
 
