@@ -1,0 +1,140 @@
+*scratchmath.txt*  Live typeset LaTeX preview
+
+==============================================================================
+CONTENTS                                                    *scratchmath-contents*
+
+  1. Introduction ........... |scratchmath|
+  2. Requirements ........... |scratchmath-requirements|
+  3. Usage .................. |scratchmath-usage|
+  4. Commands ............... |scratchmath-commands|
+  5. Mappings ............... |scratchmath-mappings|
+  6. Configuration .......... |scratchmath-config|
+  7. Backends ............... |scratchmath-backends|
+  8. Diagnostics ............ |scratchmath-diagnostics|
+  9. Troubleshooting ........ |scratchmath-troubleshooting|
+
+==============================================================================
+1. INTRODUCTION                                                    *scratchmath*
+
+Two floating windows: LaTeX (input) and Preview. The preview shows the input
+typeset by MathJax, updated as you type. Math from any buffer can be sent to
+it with an operator, a visual selection, or a range.
+
+==============================================================================
+2. REQUIREMENTS                                         *scratchmath-requirements*
+
+  - A recent Neovim (developed and tested on 0.12)
+  - node and npm; run `npm install` once in the plugin directory
+  - A terminal with the kitty graphics protocol (kitty, Ghostty, WezTerm) for
+    image output, or `chafa` for the character fallback
+  - Under tmux: `set -g allow-passthrough on` and `set -g focus-events on`
+
+==============================================================================
+3. USAGE                                                      *scratchmath-usage*
+
+  `<leader>Mo`      open empty panes, start typing in insert mode
+  `<leader>Map`     render the paragraph (any motion works)
+  `<leader>MM`      render the current line
+  `<leader>M`       in visual mode, render the selection
+
+Delimiters around the whole selection (`$..$`, `$$..$$`, `\(..\)`, `\[..\]`)
+are removed. In the input pane, `q` in normal mode closes both panes. After
+opening from a selection the cursor stays in your document, unless
+|scratchmath-opt-focus| is `'input'`.
+
+==============================================================================
+4. COMMANDS                                                *scratchmath-commands*
+
+:ScratchMath [toggle]                                            *:ScratchMath*
+:ScratchMath open
+:ScratchMath close
+:{range}ScratchMath       Render the lines of the range.
+
+Lua API: `require('scratchmath')` provides `setup()`, `open({text=...})`,
+`close()`, `toggle()`, `is_open()`, `visual()` and `operator(kind)`.
+
+==============================================================================
+5. MAPPINGS                                                *scratchmath-mappings*
+
+The default prefix `<leader>M` is configurable through the `keymaps` option.
+
+  {n}  <leader>M{motion}   render the text covered by {motion}
+  {n}  <leader>MM          render the current line
+  {x}  <leader>M           render the selection
+  {n}  <leader>Mo          toggle the empty panes
+
+==============================================================================
+6. CONFIGURATION                                              *scratchmath-config*
+
+>lua
+    require('scratchmath').setup({
+      position = 'right', size = 0.25, input_size = nil,
+      border = 'rounded', focus = 'source',
+      keymaps = { operator = '<leader>M', line = '<leader>MM',
+                  visual = '<leader>M', open = '<leader>Mo' },
+      backend = 'auto', scale = 1.3, cell = nil, color = nil,
+      debounce = 120, filetype = 'scratchmath',
+      symbols = 'braille', ex = 5, bold = 40, zoom = 4, chafa_args = {},
+      node = 'node', chafa = 'chafa',
+    })
+<
+
+                                                     *scratchmath-opt-position*
+position      'right' | 'left': panes stacked vertically.
+              'top' | 'bottom': panes side by side.
+
+                                                         *scratchmath-opt-size*
+size          Size of the pane group. A fraction of the editor width
+              (right/left) or height (top/bottom); a number > 1 is an absolute
+              size in cells.
+
+                                                   *scratchmath-opt-input_size*
+input_size    Size of the input pane within the group: a fraction (<= 1) or
+              absolute cells (> 1). Default: 6 rows for right/left, 0.4 of the
+              width for top/bottom.
+
+                                                       *scratchmath-opt-focus*
+focus         'source' keeps the cursor in your buffer after opening from a
+              selection; 'input' moves it to the input pane.
+
+keymaps       A table of keys, or `false` for none. Set a single key to
+              `false` to skip it.
+
+backend       'auto', 'kitty' or 'glyph'. See |scratchmath-backends|.
+scale         kitty: math size relative to the font size.
+cell          kitty: cell size in pixels `{ w, h }`; normally detected.
+color         Math color; default is the foreground of Normal.
+debounce      Milliseconds to wait after typing before rendering.
+filetype      Filetype of the input pane. Use 'tex' for stock TeX highlighting.
+symbols, ex, bold, zoom, chafa_args
+              glyph backend: character set (braille, quad, half), size, stroke
+              thickness, supersampling, extra chafa arguments.
+
+==============================================================================
+7. BACKENDS                                                *scratchmath-backends*
+
+kitty    A real image at the font's pixel size, using the kitty graphics
+         protocol; works through tmux passthrough.
+glyph    Colored braille or block characters through chafa; any terminal.
+
+'auto' picks kitty when it recognises kitty, Ghostty or WezTerm from the
+environment or, under tmux, from the client terminal name.
+
+==============================================================================
+8. DIAGNOSTICS                                          *scratchmath-diagnostics*
+
+MathJax parse errors appear as diagnostics in the input pane. The underline is
+placed on the command named in the message when there is one, otherwise on the
+last non-empty line.
+
+==============================================================================
+9. TROUBLESHOOTING                                  *scratchmath-troubleshooting*
+
+  - Glyphs instead of an image: set `backend = 'kitty'`; under tmux check
+    `tmux show -g allow-passthrough`.
+  - Empty preview: see `:messages`; check that `npm install` was run.
+  - Image too large/small or misplaced: set `scale`, or `cell = { w, h }` if
+    the terminal does not report its pixel size.
+  - Image stays when switching tmux windows: enable tmux `focus-events`.
+
+ vim:tw=78:ts=8:ft=help:norl:
