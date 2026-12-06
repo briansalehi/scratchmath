@@ -1,0 +1,474 @@
+-- scratchmath: type LaTeX in one float, see it rendered (as block/braille glyphs) in another.
+local M = {}
+
+local root = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':h:h:h')
+
+M.config = {
+  filetype = 'scratchmath', -- filetype of the input pane ('tex' gives stock TeX highlighting, which flags ^ and _)
+  backend = 'auto',     -- 'auto' | 'kitty' (real images, kitty graphics protocol) | 'glyph' (braille/blocks)
+  scale = 1.3,          -- kitty backend: math size relative to your font size
+  cell = nil,           -- kitty backend: override cell size in pixels, e.g. { 10, 22 }
+  position = 'right',   -- 'right' | 'left' (panes stacked) | 'top' | 'bottom' (panes side by side)
+  size = 0.25,          -- extent of the pane group: fraction of editor width (right/left) or height (top/bottom);
+                        -- a number > 1 is an absolute size in cells
+  input_size = nil,     -- input pane share of the group: fraction (<= 1) or absolute cells (> 1).
+                        -- default: 6 rows (right/left), 0.4 of the width (top/bottom)
+  focus = 'source',      -- after opening from a selection: 'input' (edit it) or 'source' (stay where you were)
+  keymaps = {           -- set to false to define none; set any single key to false/nil to skip it
+    operator = '<leader>M',   -- <leader>M{motion}: render the text covered by the motion (ap, iw, i$, ...)
+    line = '<leader>MM',      -- render the current line
+    visual = '<leader>M',     -- visual mode: render the selection
+    open = '<leader>Mo',      -- toggle the empty panes
+  },
+  border = 'rounded',
+  debounce = 120,       -- ms
+  symbols = 'braille',  -- 'braille' (2x4 dots/cell) | 'quad' (2x2) | 'half' (1x2)
+  ex = 5,               -- dots per ex: bigger = larger, crisper math, fewer chars per line
+  bold = 40,            -- stroke added to glyph outlines (0 = none); thicker reads better as dots
+  zoom = 4,             -- supersampling factor before chafa downsamples
+  color = nil,          -- math color; default: Normal's foreground
+  node = 'node',
+  chafa = 'chafa',
+  chafa_args = {},      -- extra args for chafa
+}
+
+local DOTS = { braille = { 2, 4 }, quad = { 2, 2 }, half = { 1, 2 } }
+
+local ns = vim.api.nvim_create_namespace('scratchmath')
+vim.diagnostic.config({ virtual_text = false, virtual_lines = true, underline = true, signs = false }, ns)
+
+local S = { seq = 0, pending = {}, buf = {}, win = {}, timer = nil, job = nil, tmp = nil, out = '' }
+
+local function valid(w) return w and vim.api.nvim_win_is_valid(w) end
+
+
+-- ---------------------------------------------------------------- renderer process
+
+local function color()
+  if M.config.color then return M.config.color end
+  local fg = vim.api.nvim_get_hl(0, { name = 'Normal', link = false }).fg
+  return fg and string.format('#%06x', fg) or '#ffffff'
+end
+
+local function handle_line(line)
+  local ok, msg = pcall(vim.json.decode, (line:gsub('\r$', '')))
+  -- only real responses carry `ok`; ignore anything else (e.g. a pty echoing our request)
+  if not ok or type(msg) ~= 'table' or msg.ok == nil then return end
+  local cb = S.pending[msg.id]
+  S.pending[msg.id] = nil
+  if cb then cb(msg) end
+end
+
+local function ensure_job()
+  if S.job then return true end
+  S.tmp = S.tmp or vim.fn.tempname()
+  vim.fn.mkdir(S.tmp, 'p')
+  S.out = ''
+  S.job = vim.fn.jobstart({ M.config.node, root .. '/node/render.mjs' }, {
+    cwd = root,
+    pty = false,
+    on_stdout = function(_, data)
+      -- data is a list of chunks split on \n; first element continues the previous partial line
+      for i, chunk in ipairs(data) do
+        S.out = S.out .. chunk
+        if i < #data then
+          local line = S.out
+          S.out = ''
+          if line ~= '' then vim.schedule(function() handle_line(line) end) end
+        end
+      end
+    end,
+    on_stderr = function(_, data)
+      local msg = vim.trim(table.concat(data, '\n'))
+      if msg ~= '' then vim.schedule(function() vim.notify('scratchmath: ' .. msg, vim.log.levels.WARN) end) end
+    end,
+    on_exit = function() S.job = nil end,
+  })
+  if S.job <= 0 then
+    S.job = nil
+    vim.notify('scratchmath: could not start `' .. M.config.node .. '`', vim.log.levels.ERROR)
+    return false
+  end
+  return true
+end
+
+
+-- ---------------------------------------------------------------- kitty graphics backend
+
+local IMG_ID = 7391
+
+local function backend()
+  local b = M.config.backend
+  if b ~= 'auto' then return b end
+  local e = vim.env
+  local term = e.TERM or ''
+  if e.KITTY_WINDOW_ID or e.GHOSTTY_RESOURCES_DIR or e.WEZTERM_EXECUTABLE or term:match('kitty') or term:match('ghostty') then
+    return 'kitty'
+  end
+  if e.TMUX then
+    local r = vim.system({ 'tmux', 'display-message', '-p', '#{client_termname}' }, { text = true }):wait()
+    local t = r.stdout or ''
+    if t:match('kitty') or t:match('ghostty') then return 'kitty' end
+  end
+  return 'glyph'
+end
+
+-- cell size in pixels: from the tty (ioctl), else config, else a guess
+local function cell_px()
+  if M.config.cell then return M.config.cell[1], M.config.cell[2] end
+  local ok, ffi = pcall(require, 'ffi')
+  if ok then
+    pcall(ffi.cdef, 'typedef struct { unsigned short row, col, xpixel, ypixel; } scratchmath_winsize; int ioctl(int, unsigned long, ...);')
+    local ws = ffi.new('scratchmath_winsize')
+    if ffi.C.ioctl(1, 0x5413, ws) == 0 and ws.xpixel > 0 and ws.col > 0 then
+      return ws.xpixel / ws.col, ws.ypixel / ws.row
+    end
+  end
+  if not S.warned_cell then
+    S.warned_cell = true
+    vim.notify('scratchmath: terminal did not report pixel size; assuming 10x20 cells (set `cell = { w, h }`)', vim.log.levels.WARN)
+  end
+  return 10, 20
+end
+
+-- where this tmux pane's top-left sits on the real terminal screen (0-based row, col)
+local function tmux_offset()
+  if not vim.env.TMUX then return 0, 0 end
+  if S.offset then return S.offset[1], S.offset[2] end
+  local function sh(args) return vim.trim(vim.system(args, { text = true }):wait().stdout or '') end
+  local pane = vim.env.TMUX_PANE
+  local pos = sh({ 'tmux', 'display-message', '-p', '-t', pane, '#{pane_top} #{pane_left}' })
+  local top, left = pos:match('(%d+)%s+(%d+)')
+  top, left = tonumber(top) or 0, tonumber(left) or 0
+  if sh({ 'tmux', 'show-options', '-Av', 'status' }) ~= 'off' and sh({ 'tmux', 'show-options', '-Av', 'status-position' }) == 'top' then
+    top = top + 1
+  end
+  S.offset = { top, left }
+  return top, left
+end
+
+local function passthrough(seq)
+  if vim.env.TMUX then return '\27Ptmux;' .. seq:gsub('\27', '\27\27') .. '\27\\' end
+  return seq
+end
+
+local function kitty_delete()
+  if S.shown then
+    S.shown = false
+    vim.api.nvim_ui_send(passthrough(('\27_Ga=d,d=I,i=%d,q=2\27\\'):format(IMG_ID)))
+  end
+end
+
+local function kitty_place(png, w, h)
+  if not valid(S.win.preview) then return end
+  S.last = { png, w, h }
+  local cw, ch = cell_px()
+  local pos = vim.api.nvim_win_get_position(S.win.preview)
+  local r0, c0 = tmux_offset()
+  local b = M.config.border
+  local bw = (b == 'none' or b == '' or b == false) and 0 or 1 -- position is the outer corner: step inside the border
+  pos = { pos[1] + bw, pos[2] + bw }
+  local maxw = math.floor(vim.api.nvim_win_get_width(S.win.preview) * cw)
+  local maxh = math.floor(vim.api.nvim_win_get_height(S.win.preview) * ch)
+  local ctl = ('a=T,f=100,t=f,i=%d,p=1,C=1,q=2,w=%d,h=%d'):format(IMG_ID, math.min(w, maxw), math.min(h, maxh))
+  local seq = ('\0277\27[%d;%dH\27_G%s;%s\27\\\0278'):format(
+    r0 + pos[1] + 1, c0 + pos[2] + 1, ctl, vim.base64.encode(png))
+  vim.api.nvim_ui_send(passthrough(seq))
+  S.shown = true
+end
+
+-- ---------------------------------------------------------------- diagnostics (MathJax parse errors)
+
+local function set_diag(msg, lines)
+  local b = S.buf.input
+  if not b or not vim.api.nvim_buf_is_valid(b) then return end
+  if not msg or msg == vim.NIL then vim.diagnostic.reset(ns, b); return end
+  local lnum, col, end_col
+  local tok = msg:match('\\%a+') -- point at the offending command if the message names one
+  if tok then
+    for i, l in ipairs(lines) do
+      local a = l:find(tok, 1, true)
+      if a then lnum, col, end_col = i - 1, a - 1, a - 1 + #tok; break end
+    end
+  end
+  if not lnum then -- no position info from MathJax: mark the last non-empty line
+    for i = #lines, 1, -1 do
+      if lines[i]:match('%S') then lnum, col, end_col = i - 1, 0, #lines[i]; break end
+    end
+  end
+  vim.diagnostic.set(ns, b, { { lnum = lnum or 0, col = col or 0, end_col = end_col or 0,
+    severity = vim.diagnostic.severity.ERROR, source = 'MathJax', message = msg } })
+end
+
+-- ---------------------------------------------------------------- preview output
+
+local function preview_write(text, hl)
+  kitty_delete()
+  local b = S.buf.preview
+  if not b or not vim.api.nvim_buf_is_valid(b) then return end
+  text = text:gsub('\r?\n$', ''):gsub('\r?\n', '\r\n')
+  if hl then text = hl .. text .. '\27[0m' end
+  vim.api.nvim_chan_send(S.chan, '\27[2J\27[3J\27[H' .. text)
+end
+
+local function show_png(png, w, h, id)
+  local c = M.config
+  if backend() == 'kitty' then
+    if id == S.seq then
+      local b = S.buf.preview
+      if b and vim.api.nvim_buf_is_valid(b) then vim.api.nvim_chan_send(S.chan, '\27[2J\27[3J\27[H') end
+      kitty_place(png, w, h)
+    end
+    return
+  end
+  local dx, dy = unpack(DOTS[c.symbols] or DOTS.braille)
+  local cols, rows = math.ceil(w / dx), math.ceil(h / dy)
+  local avail = valid(S.win.preview) and vim.api.nvim_win_get_width(S.win.preview) or cols
+  if cols > avail then -- cannot wrap any further: shrink to fit instead of letting the terminal wrap it
+    rows = math.max(1, math.floor(rows * avail / cols + 0.5))
+    cols = avail
+  end
+  local args = {
+    c.chafa, '-f', 'symbols', '--symbols', c.symbols, '-c', 'full', '--fg-only', '--bg=000000',
+    '--stretch', '--animate=off', '-s', cols .. 'x' .. rows,
+  }
+  vim.list_extend(args, c.chafa_args)
+  args[#args + 1] = png
+  vim.system(args, { text = true }, function(r)
+    vim.schedule(function()
+      if id ~= S.seq then return end -- a newer request superseded this one
+      if r.code ~= 0 then
+        preview_write('chafa failed: ' .. (r.stderr or ''), '\27[31m')
+      else
+        preview_write(r.stdout)
+      end
+    end)
+  end)
+end
+
+local function render_now()
+  if not valid(S.win.input) or not valid(S.win.preview) then return end
+  local lines = vim.api.nvim_buf_get_lines(S.buf.input, 0, -1, false)
+  local tex = table.concat(lines, '\n')
+  if vim.trim(tex) == '' then
+    S.seq = S.seq + 1
+    set_diag(nil, lines)
+    preview_write('')
+    return
+  end
+  if not ensure_job() then return end
+  local c = M.config
+  local dx = (DOTS[c.symbols] or DOTS.braille)[1]
+  local ex, zoom, bold, unit = c.ex, c.zoom, c.bold, dx
+  if backend() == 'kitty' then
+    local cw, ch = cell_px()
+    ex, zoom, bold, unit = ch * 0.4 * c.scale, 1, 0, cw
+  end
+  S.seq = S.seq + 1
+  local id = S.seq
+  S.pending[id] = function(msg)
+    if id ~= S.seq then return end
+    if msg.ok then set_diag(msg.diag, lines); show_png(msg.png, msg.w, msg.h, id)
+    else preview_write(msg.error or 'render error', '\27[31m') end
+  end
+  local width_cols = vim.api.nvim_win_get_width(S.win.preview)
+  vim.fn.chansend(S.job, vim.json.encode({
+    id = id, tex = tex, width = math.floor(width_cols * unit), ex = ex, color = color(), zoom = zoom, bold = bold,
+    out = S.tmp .. '/' .. id .. '.png',
+  }) .. '\n')
+  -- old PNGs: keep only the last few
+  pcall(os.remove, S.tmp .. '/' .. (id - 4) .. '.png')
+end
+
+local function schedule_render()
+  if S.timer then S.timer:stop() else S.timer = assert(vim.uv.new_timer()) end
+  S.timer:start(M.config.debounce, 0, vim.schedule_wrap(render_now))
+end
+
+-- ---------------------------------------------------------------- input text / selections
+
+-- `$x$`, `$$x$$`, `\(x\)` and `\[x\]` -> `x`, so math can be taken straight out of a .tex file
+local function strip_delims(t)
+  t = vim.trim(t)
+  for _, pat in ipairs({ '^%$%$(.-)%$%$$', '^%$(.-)%$$', '^\\%((.-)\\%)$', '^\\%[(.-)\\%]$' }) do
+    local inner = t:match(pat)
+    if inner then return vim.trim(inner) end
+  end
+  return t
+end
+
+local function set_text(text)
+  if not (S.buf.input and vim.api.nvim_buf_is_valid(S.buf.input)) then return end
+  vim.api.nvim_buf_set_lines(S.buf.input, 0, -1, false, vim.split(strip_delims(text), '\n', { plain = true }))
+  schedule_render()
+end
+
+-- ---------------------------------------------------------------- layout / lifecycle
+
+local function layout()
+  local c = M.config
+  local cols = vim.o.columns
+  local top = (vim.o.showtabline == 2 or (vim.o.showtabline == 1 and #vim.api.nvim_list_tabpages() > 1)) and 1 or 0
+  local bottom = vim.o.cmdheight + (vim.o.laststatus > 0 and 1 or 0)
+  local avail = vim.o.lines - top - bottom
+  local bd = c.border
+  local pad = (bd == 'none' or bd == '' or bd == false) and 0 or 2 -- border cells per axis
+  -- outer extent: fraction of `total`, or absolute inner cells plus border
+  local function outer(v, total)
+    if v <= 1 then return math.floor(total * v + 0.5) end
+    return math.floor(v) + pad
+  end
+  local function clamp(v, lo, hi) return math.max(lo, math.min(v, hi)) end
+  local pos = c.position
+  local i, p
+  if pos == 'left' or pos == 'right' then
+    local ow = clamp(outer(c.size, cols), 12 + pad, cols - 10)
+    local oh1 = clamp(outer(c.input_size or 6, avail), 2 + pad, avail - (3 + pad))
+    local col = pos == 'right' and (cols - ow) or 0
+    i = { relative = 'editor', row = top, col = col, width = ow - pad, height = oh1 - pad }
+    p = { relative = 'editor', row = top + oh1, col = col, width = ow - pad, height = avail - oh1 - pad }
+  else -- 'top' | 'bottom'
+    local oh = clamp(outer(c.size, avail), 3 + pad, avail - 4)
+    local ow1 = clamp(outer(c.input_size or 0.4, cols), 8 + pad, cols - (8 + pad))
+    local row = pos == 'bottom' and (top + avail - oh) or top
+    i = { relative = 'editor', row = row, col = 0, width = ow1 - pad, height = oh - pad }
+    p = { relative = 'editor', row = row, col = ow1, width = cols - ow1 - pad, height = oh - pad }
+  end
+  return i, p
+end
+
+function M.is_open() return valid(S.win.input) end
+
+function M.close()
+  if S.timer then S.timer:stop() end
+  kitty_delete()
+  if S.buf.input and vim.api.nvim_buf_is_valid(S.buf.input) then vim.diagnostic.reset(ns, S.buf.input) end
+  S.last = nil
+  S.seq = S.seq + 1
+  for _, k in ipairs({ 'input', 'preview' }) do
+    if valid(S.win[k]) then pcall(vim.api.nvim_win_close, S.win[k], true) end
+    if S.buf[k] and vim.api.nvim_buf_is_valid(S.buf[k]) then pcall(vim.api.nvim_buf_delete, S.buf[k], { force = true }) end
+  end
+  S.win, S.buf = {}, {}
+  if S.aug then pcall(vim.api.nvim_del_augroup_by_id, S.aug); S.aug = nil end
+  if S.back and valid(S.back) then vim.api.nvim_set_current_win(S.back) end
+end
+
+function M.open(opts)
+  opts = opts or {}
+  if M.is_open() then
+    if opts.text then set_text(opts.text) end
+    vim.api.nvim_set_current_win(S.win.input)
+    return
+  end
+  local c = M.config
+  S.back = vim.api.nvim_get_current_win()
+  S.offset = nil
+  local li, lp = layout()
+
+  S.buf.input = vim.api.nvim_create_buf(false, true)
+  vim.bo[S.buf.input].filetype = c.filetype
+  vim.bo[S.buf.input].syntax = 'scratchmath'
+  vim.bo[S.buf.input].commentstring = '%% %s'
+  vim.bo[S.buf.input].bufhidden = 'wipe'
+  S.buf.preview = vim.api.nvim_create_buf(false, true)
+  S.chan = vim.api.nvim_open_term(S.buf.preview, {})
+
+  S.win.preview = vim.api.nvim_open_win(S.buf.preview, false, vim.tbl_extend('force', lp,
+    { style = 'minimal', border = c.border, title = ' Preview ', title_pos = 'center', focusable = false }))
+  S.win.input = vim.api.nvim_open_win(S.buf.input, true, vim.tbl_extend('force', li,
+    { style = 'minimal', border = c.border, title = ' LaTeX ', title_pos = 'center' }))
+  vim.wo[S.win.input].wrap = true
+  vim.wo[S.win.input].linebreak = true
+
+  S.aug = vim.api.nvim_create_augroup('scratchmath', { clear = true })
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+    group = S.aug, buffer = S.buf.input, callback = schedule_render,
+  })
+  vim.api.nvim_create_autocmd('VimResized', {
+    group = S.aug, callback = function()
+      if not M.is_open() then return end
+      S.offset = nil
+      local a, b = layout()
+      vim.api.nvim_win_set_config(S.win.input, a)
+      vim.api.nvim_win_set_config(S.win.preview, b)
+      schedule_render()
+    end,
+  })
+  vim.api.nvim_create_autocmd('FocusLost', { group = S.aug, callback = kitty_delete })
+  vim.api.nvim_create_autocmd('FocusGained', {
+    group = S.aug, callback = function()
+      S.offset = nil
+      if S.last and backend() == 'kitty' then kitty_place(unpack(S.last)) end
+    end,
+  })
+  vim.api.nvim_create_autocmd('WinClosed', {
+    group = S.aug, pattern = tostring(S.win.input), once = true, callback = function() vim.schedule(M.close) end,
+  })
+  vim.api.nvim_create_autocmd('VimLeavePre', {
+    group = S.aug, callback = function() if S.job then vim.fn.jobstop(S.job) end end,
+  })
+  vim.keymap.set('n', 'q', M.close, { buffer = S.buf.input, desc = 'Close scratchmath' })
+
+  ensure_job() -- warm up MathJax while the user starts typing
+  if opts.text then
+    set_text(opts.text)
+    if c.focus == 'source' and valid(S.back) then vim.api.nvim_set_current_win(S.back)
+    else vim.cmd.stopinsert() end
+  else
+    vim.cmd.startinsert()
+  end
+end
+
+function M.toggle() if M.is_open() then M.close() else M.open() end end
+
+-- ---------------------------------------------------------------- selections and keymaps
+
+--- operatorfunc: render the text covered by a motion
+function M.operator(kind)
+  local t = ({ line = 'V', char = 'v', block = '\22' })[kind] or 'v'
+  local lines = vim.fn.getregion(vim.fn.getpos("'["), vim.fn.getpos("']"), { type = t })
+  M.open({ text = table.concat(lines, '\n') })
+end
+
+--- render the current visual selection
+function M.visual()
+  local lines = vim.fn.getregion(vim.fn.getpos('v'), vim.fn.getpos('.'), { type = vim.fn.mode() })
+  vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'nx', false)
+  M.open({ text = table.concat(lines, '\n') })
+end
+
+local function map_keys()
+  for _, m in ipairs(S.maps or {}) do pcall(vim.keymap.del, m[1], m[2]) end
+  S.maps = {}
+  local k = M.config.keymaps
+  if not k then return end
+  local function map(mode, lhs, rhs, desc, expr)
+    if not lhs then return end
+    vim.keymap.set(mode, lhs, rhs, { desc = 'ScratchMath: ' .. desc, expr = expr })
+    S.maps[#S.maps + 1] = { mode, lhs }
+  end
+  local function op(keys)
+    return function()
+      vim.o.operatorfunc = "v:lua.require'scratchmath'.operator"
+      return keys
+    end
+  end
+  map('n', k.operator, op('g@'), 'render {motion}', true)
+  map('n', k.line, op('g@_'), 'render line', true)
+  map('x', k.visual, M.visual, 'render selection')
+  map('n', k.open, M.toggle, 'toggle')
+end
+
+function M.setup(opts)
+  M.config = vim.tbl_deep_extend('force', M.config, opts or {})
+  S.configured = true
+  map_keys()
+end
+
+--- called by plugin/ when the user never called setup()
+function M.default_keymaps()
+  if not S.configured then map_keys() end
+end
+
+return M
