@@ -106,4 +106,4 @@ Put scratch files in the session scratchpad, not in the repo or `/tmp`.
   what one file can reasonably hold.
 - The node process must stay a long-lived, line-oriented JSON server; MathJax start-up is the slow part.
 - Do not commit unless the user asks. When they do: one-line message, no body, no attribution lines.
-- Do not push unless asked. The remote is `fserver` (`fserver:projects/scratchmath`).
+- Do not push unless asked. Remotes: `github` (`git@github.com:briansalehi/scratchmath.git`, the tracked one) and `server` (`fserver:projects/scratchmath`).
