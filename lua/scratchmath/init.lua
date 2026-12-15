@@ -27,7 +27,9 @@ M.config = {
   bold = 40,            -- stroke added to glyph outlines (0 = none); thicker reads better as dots
   zoom = 4,             -- supersampling factor before chafa downsamples
   color = nil,          -- math color; default: Normal's foreground
+  auto_install = true,  -- run `npm ci` in the plugin directory when the node dependencies are missing or outdated
   node = 'node',
+  npm = 'npm',
   chafa = 'chafa',
   chafa_args = {},      -- extra args for chafa
 }
@@ -82,7 +84,7 @@ local function ensure_job()
       local msg = vim.trim(table.concat(data, '\n'))
       if msg ~= '' then vim.schedule(function() vim.notify('scratchmath: ' .. msg, vim.log.levels.WARN) end) end
     end,
-    on_exit = function() S.job = nil end,
+    on_exit = function(id) if S.job == id then S.job = nil end end, -- a restarted job may already have replaced it
   })
   if S.job <= 0 then
     S.job = nil
@@ -246,8 +248,81 @@ local function show_png(png, w, h, id)
   end)
 end
 
+-- ---------------------------------------------------------------- node dependencies
+
+local INSTALLING = 'Installing dependencies (npm ci)...'
+
+-- Does node_modules match package-lock.json? npm writes node_modules/.package-lock.json last, so a missing
+-- one also means an interrupted install. Versions are compared rather than file times, because every release
+-- touches package-lock.json.
+local function deps_ok()
+  local function packages(path)
+    local f = io.open(root .. path)
+    if not f then return end
+    local ok, t = pcall(vim.json.decode, f:read('*a'))
+    f:close()
+    return ok and type(t) == 'table' and t.packages or nil
+  end
+  local want, have = packages('/package-lock.json'), packages('/node_modules/.package-lock.json')
+  if not have then return false end
+  for name, p in pairs(want or {}) do
+    if name ~= '' then -- '' is this plugin itself
+      local h = have[name]
+      if h and h.version ~= p.version then return false end
+      if not h and not p.optional then return false end -- optional: binaries for other platforms
+    end
+  end
+  return true
+end
+
+--- install the node dependencies (asynchronously), then render if the panes are open
+function M.install()
+  if S.installing then return end
+  local function fail(msg)
+    S.install_error = msg
+    vim.notify('scratchmath: ' .. msg, vim.log.levels.ERROR)
+    preview_write(msg, '\27[31m')
+  end
+  local npm = M.config.npm
+  if vim.fn.executable(npm) == 0 then
+    return fail('`' .. npm .. '` not found. Install Node.js and npm, then run :ScratchMath install')
+  end
+  if S.job then -- it loads files from node_modules, which is about to be replaced
+    vim.fn.jobstop(S.job)
+    S.job = nil
+  end
+  S.installing, S.install_error = true, nil
+  S.seq = S.seq + 1 -- drop renders still in flight
+  vim.notify('scratchmath: installing node dependencies', vim.log.levels.INFO)
+  preview_write(INSTALLING)
+  -- `ci`, not `install`: exact locked versions, and package-lock.json is never modified
+  vim.system({ npm, 'ci', '--no-audit', '--no-fund' }, { cwd = root, text = true }, vim.schedule_wrap(function(r)
+    S.installing = false
+    if r.code ~= 0 then
+      return fail('npm ci failed in ' .. root .. '\n' .. vim.trim(r.stderr or ''))
+    end
+    vim.notify('scratchmath: node dependencies installed', vim.log.levels.INFO)
+    if M.is_open() then M._render() end
+  end))
+end
+
+-- true when the renderer can start; otherwise installs, or says in the preview what is wrong
+local function ensure_deps()
+  if S.job then return true end
+  if S.installing then preview_write(INSTALLING); return false end
+  if S.install_error then preview_write(S.install_error, '\27[31m'); return false end -- no retry on every keystroke
+  if deps_ok() then return true end
+  if M.config.auto_install then
+    M.install()
+  else
+    preview_write('Node dependencies are missing or outdated.\nRun :ScratchMath install', '\27[31m')
+  end
+  return false
+end
+
 local function render_now()
   if not valid(S.win.input) or not valid(S.win.preview) then return end
+  if not ensure_deps() then return end
   local lines = vim.api.nvim_buf_get_lines(S.buf.input, 0, -1, false)
   local tex = table.concat(lines, '\n')
   if vim.trim(tex) == '' then
@@ -279,6 +354,8 @@ local function render_now()
   -- old PNGs: keep only the last few
   pcall(os.remove, S.tmp .. '/' .. (id - 4) .. '.png')
 end
+
+M._render = render_now -- for M.install(), defined above it
 
 local function schedule_render()
   if S.timer then S.timer:stop() else S.timer = assert(vim.uv.new_timer()) end
@@ -340,6 +417,8 @@ end
 function M.is_open() return valid(S.win.input) end
 
 function M.close()
+  -- first, or our own WinClosed autocmd schedules a second close that hits panes reopened right away
+  if S.aug then pcall(vim.api.nvim_del_augroup_by_id, S.aug); S.aug = nil end
   if S.timer then S.timer:stop() end
   kitty_delete()
   if S.buf.input and vim.api.nvim_buf_is_valid(S.buf.input) then vim.diagnostic.reset(ns, S.buf.input) end
@@ -350,7 +429,6 @@ function M.close()
     if S.buf[k] and vim.api.nvim_buf_is_valid(S.buf[k]) then pcall(vim.api.nvim_buf_delete, S.buf[k], { force = true }) end
   end
   S.win, S.buf = {}, {}
-  if S.aug then pcall(vim.api.nvim_del_augroup_by_id, S.aug); S.aug = nil end
   if S.back and valid(S.back) then vim.api.nvim_set_current_win(S.back) end
 end
 
@@ -410,7 +488,8 @@ function M.open(opts)
   })
   vim.keymap.set('n', 'q', M.close, { buffer = S.buf.input, desc = 'Close scratchmath' })
 
-  ensure_job() -- warm up MathJax while the user starts typing
+  S.install_error = nil -- reopening retries a failed install
+  if ensure_deps() then ensure_job() end -- warm up MathJax while the user starts typing
   if opts.text then
     set_text(opts.text)
     if c.focus == 'source' and valid(S.back) then vim.api.nvim_set_current_win(S.back)

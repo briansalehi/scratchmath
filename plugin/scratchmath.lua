@@ -8,11 +8,11 @@ vim.api.nvim_create_user_command('ScratchMath', function(a)
     return
   end
   local act = a.args ~= '' and a.args or 'toggle'
-  if act == 'open' or act == 'close' or act == 'toggle' then sm[act]()
+  if act == 'open' or act == 'close' or act == 'toggle' or act == 'install' then sm[act]()
   else vim.notify('ScratchMath: unknown action ' .. act, vim.log.levels.ERROR) end
 end, {
   nargs = '?', range = true,
-  complete = function() return { 'open', 'close', 'toggle' } end,
+  complete = function() return { 'open', 'close', 'toggle', 'install' } end,
 })
 
 -- default keymaps, unless the user configures them through setup()

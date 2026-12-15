@@ -26,14 +26,17 @@ low resolution. For good output use kitty, Ghostty, or WezTerm.
 
 ## Installation
 
-The plugin has a Node dependency, so run `npm install` once in the plugin directory.
+The plugin installs its Node dependencies by itself: the first time you open the panes it runs `npm ci` in
+the plugin directory, then renders what you typed. It does so again when an update changes the dependencies.
+Run `:ScratchMath install` to do it by hand, or set `auto_install = false` to only be told when it is needed.
 
 **lazy.nvim**
 
 ```lua
 {
   'briansalehi/scratchmath',           -- or dir = '/path/to/scratchmath'
-  build = 'npm install',
+  version = '*',                      -- latest release; leave out to follow master
+  build = 'npm ci',                   -- optional: install the dependencies now, not on first use
   opts = {},                          -- see Configuration
 }
 ```
@@ -42,10 +45,17 @@ The plugin has a Node dependency, so run `npm install` once in the plugin direct
 
 ```sh
 git clone https://github.com/briansalehi/scratchmath.git ~/.local/share/nvim/site/pack/dev/start/scratchmath
-cd ~/.local/share/nvim/site/pack/dev/start/scratchmath && npm install
 ```
 
-**`vim.pack`**: add the repository, then run `npm install` inside its directory.
+**`vim.pack`**
+
+```lua
+vim.pack.add({ 'https://github.com/briansalehi/scratchmath' })
+```
+
+This follows master; `:lua vim.pack.update({ 'scratchmath' })` fetches the latest change. Every change is also
+tagged, so you can stay on 1.x releases with
+`{ src = 'https://github.com/briansalehi/scratchmath', version = vim.version.range('1') }`.
 
 Optionally generate the help tags: `:helptags ALL`.
 
@@ -71,6 +81,7 @@ Also set `set -g focus-events on`, so the image is hidden when you switch tmux w
 | `<leader>M` in visual mode | Render the selection (`v`, `V`, or block). |
 | `:ScratchMath` | Toggle. Also `:ScratchMath open` and `:ScratchMath close`. |
 | `:'<,'>ScratchMath` | Render the lines of a range. |
+| `:ScratchMath install` | Install or repair the Node dependencies. |
 
 Math delimiters are removed for you. A selection that is wrapped in `$…$`, `$$…$$`,
 `\(…\)` or `\[…\]` is rendered without the delimiters. Select a whole `$$ … $$` block across
@@ -149,8 +160,12 @@ require('scratchmath').setup({
   zoom       = 4,        -- supersampling before downscaling
   chafa_args = {},       -- extra arguments passed to chafa
 
+  -- Node dependencies
+  auto_install = true,   -- run `npm ci` in the plugin directory when they are missing or outdated
+
   -- Executables
   node  = 'node',
+  npm   = 'npm',
   chafa = 'chafa',
 })
 ```
@@ -209,8 +224,8 @@ Set `backend = 'kitty'`. If you are in tmux, check that `tmux show -g allow-pass
 Verify your terminal with `kitten icat some.png` (kitty) outside Neovim.
 
 **Nothing appears in the preview.**
-Run `:messages`. A `scratchmath:` warning usually means `node` was not found or `npm install` was not run
-in the plugin directory.
+Run `:messages`. A `scratchmath:` message usually means `node` or `npm` was not found, or that installing the
+dependencies failed. Fix the cause, then run `:ScratchMath install` or reopen the panes to retry.
 
 **The image is misplaced, or too large or small.**
 The plugin reads the terminal's cell size from the tty. If it cannot, it warns and assumes 10x20 pixels;

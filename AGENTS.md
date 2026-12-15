@@ -59,6 +59,11 @@ package.json, package-lock.json   deps: @mathjax/src, @resvg/resvg-js (node_modu
   filetype and syntax file. `filetype` is configurable.
 - `:set rtp+=` after startup does not source `plugin/`; use `:runtime plugin/scratchmath.lua`.
 - `noerrors` is not a MathJax 4 package; only `ams` is loaded.
+- **Dependencies are checked by version, not by file time** (`deps_ok()`): every release bumps the version in
+  `package-lock.json`, which would otherwise trigger a reinstall. A failed install is not retried until the
+  panes are reopened, because `render_now()` runs after every edit.
+- **The install cannot be a `PackChanged` hook in the plugin**: on a first install that event fires before the
+  plugin is loaded. It runs on first open instead.
 
 ## Config
 
@@ -74,7 +79,7 @@ Layout options: `position` (`right|left` stack the panes; `top|bottom` put them 
 ## Development and testing
 
 Requirements: Neovim 0.12 (uses `nvim_ui_send`, `vim.fn.getregion`, `vim.system`, `vim.base64`,
-`virtual_lines`), `node`, `chafa` (glyph backend), `npm install` run in the repo root.
+`virtual_lines`), `node` and `npm` (dependencies install on first open), `chafa` (glyph backend).
 
 Run the plugin without installing it:
 
@@ -99,6 +104,19 @@ echo '{"id":1,"tex":"\\frac{a}{b}","width":300,"ex":6,"color":"#ffffff","zoom":1
 ```
 
 Put scratch files in the session scratchpad, not in the repo or `/tmp`.
+
+## Releases
+
+Versions are tags `vX.Y.Z`, matching `package.json`. Every change is tagged and gets a minor bump (major if
+it breaks a user's config). Only when the user asks, after the change itself is committed:
+
+```
+npm version minor -m "Release v%s"        # bumps package.json + package-lock.json, commits, tags
+git push --follow-tags github master && git push --follow-tags server master
+gh release create vX.Y.Z --generate-notes
+```
+
+Never move a published tag.
 
 ## Conventions
 
