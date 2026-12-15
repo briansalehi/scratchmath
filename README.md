@@ -1,22 +1,22 @@
 # scratchmath
 
-Type LaTeX in a small Neovim pane and see it **typeset** in the pane next to it, as you type.
-Select math in any buffer (a `.tex` file, Markdown, a code comment) and preview it with one key.
+Type LaTeX or [Typst](https://typst.app/) math in a small Neovim pane and see it **typeset** in the pane next to it, as you type.
+Select math in any buffer (a `.tex` or `.typ` file, Markdown, a code comment) and preview it with one key.
 
-- Real typeset output, rendered by [MathJax 4](https://www.mathjax.org/), including automatic line breaking
-  so long formulas wrap to the pane width.
+- Real typeset output, rendered by [MathJax 4](https://www.mathjax.org/) or the Typst compiler, including
+  automatic line breaking so long formulas wrap to the pane width.
 - Shows the result as a real image inside Neovim (kitty graphics protocol), or as braille/block
   characters on terminals without image support.
 - Works inside tmux.
 - Surround-style keys: `<leader>Map` renders a paragraph, `<leader>Miw` a word, and so on.
-- Syntax highlighting for math, and MathJax parse errors shown as diagnostics.
+- Syntax highlighting for math, and parse errors shown as diagnostics.
 
 ## Requirements
 
 | Needed | For |
 |---|---|
 | A recent Neovim (developed and tested on **0.12**) | everything |
-| `node` and `npm` (tested with Node 25) | the MathJax renderer |
+| `node` and `npm` (tested with Node 25) | the renderer (MathJax and the Typst compiler are installed as Node packages; no `typst` binary is needed) |
 | A terminal with the kitty graphics protocol (kitty, Ghostty, WezTerm) | image output (recommended) |
 | [`chafa`](https://hpjansson.org/chafa/) | the fallback output (braille/block characters) |
 | tmux with `set -g allow-passthrough on` | only when running inside tmux |
@@ -75,12 +75,13 @@ Also set `set -g focus-events on`, so the image is hidden when you switch tmux w
 
 | Keys | Does |
 |---|---|
-| `<leader>Mo` | Toggle the empty panes. You start typing LaTeX in insert mode. |
+| `<leader>Mo` | Toggle the empty panes. You start typing math in insert mode. |
 | `<leader>M{motion}` | Render the text covered by a motion: `<leader>Map` (paragraph), `<leader>Miw` (word), `<leader>Mi(` (inside parentheses), `<leader>M3j` (this line and three below), ... |
 | `<leader>MM` | Render the current line. |
 | `<leader>M` in visual mode | Render the selection (`v`, `V`, or block). |
 | `:ScratchMath` | Toggle. Also `:ScratchMath open` and `:ScratchMath close`. |
 | `:'<,'>ScratchMath` | Render the lines of a range. |
+| `:ScratchMath typst`, `:ScratchMath latex` | Switch the open panes to that language, or open them in it. |
 | `:ScratchMath install` | Install or repair the Node dependencies. |
 
 Math delimiters are removed for you. A selection that is wrapped in `$…$`, `$$…$$`,
@@ -91,13 +92,25 @@ several lines and only the formula is previewed.
 > `Euler: $e^{i\pi}+1=0$ is nice` is rendered as it stands, text included.
 > Select just the formula in visual mode to preview only the math.
 
+### LaTeX or Typst
+
+The title of the input pane shows its language. It is chosen when you open the panes or send text to them:
+
+- From a `typst` buffer it is Typst, from a `tex` buffer it is LaTeX.
+- From any other buffer it is the `syntax` option (`'latex'` by default), or the current language if the panes
+  are already open.
+
+Press `<Tab>` in normal mode in the input pane to switch. This changes how the text is read; it does not
+translate it. In Typst the input is the inside of `$ … $`, so write `sqrt(x^2 + 1) / b`, not `$sqrt(x^2 + 1) / b$`
+(a `$…$` around a whole selection is removed for you). Code works with `#`, for example `#let k = 3`.
+
 ### In the panes
 
-Two floating windows appear: **LaTeX** (input) and **Preview**.
+Two floating windows appear: **LaTeX** or **Typst** (input) and **Preview**.
 
 - Type in the input pane. The preview updates about 120 ms after you stop typing.
 - When opened from a selection, the cursor stays in your document (`focus = 'source'`). Press
-  `<leader>Mo` to close, or set `focus = 'input'` to be placed in the input pane to edit the LaTeX.
+  `<leader>Mo` to close, or set `focus = 'input'` to be placed in the input pane to edit the math.
 - In the input pane, press `q` in normal mode to close both panes. `:ScratchMath close` and
   `<leader>Mo` also close them from anywhere.
 - Opening from a selection while the panes are already open replaces the input text.
@@ -121,12 +134,18 @@ the message below the line. For example:
 The underline sits on the offending command when the message names one; otherwise it marks the
 last non-empty line. The preview still shows what MathJax could render, including its error box.
 
+Typst errors are placed exactly where the compiler reports them, with its hints. Typst renders nothing when there
+is an error, so the preview keeps the last image while you type, or shows the message if there is none.
+
 ## Configuration
 
 Call `setup()` with any of these. Everything is optional; the values below are the defaults.
 
 ```lua
 require('scratchmath').setup({
+  -- Input language: 'latex' | 'typst'. Buffers with filetype tex or typst override it.
+  syntax     = 'latex',
+
   -- Layout
   position   = 'right',  -- 'right' | 'left' (panes stacked vertically)
                          -- 'top'   | 'bottom' (panes side by side)
@@ -143,6 +162,7 @@ require('scratchmath').setup({
     line     = '<leader>MM',   -- current line
     visual   = '<leader>M',    -- visual selection
     open     = '<leader>Mo',   -- toggle empty panes
+    syntax   = '<Tab>',        -- in the input pane: switch between LaTeX and Typst
   },
 
   -- Rendering
@@ -185,8 +205,8 @@ require('scratchmath').setup({ keymaps = { operator = '<leader>tm', line = '<lea
 ```
 
 Without a `setup()` call the defaults apply, including the keymaps. You can also bind your own
-keys to the public functions: `require('scratchmath').open({ text = '...' })`, `.close()`,
-`.toggle()`, `.visual()`, and `.operator(kind)`.
+keys to the public functions: `require('scratchmath').open({ text = '...', syntax = 'typst' })`,
+`.close()`, `.toggle()`, `.set_syntax('typst')` (no argument: the other language), `.visual()`, and `.operator(kind)`.
 
 ## Output backends
 
@@ -204,7 +224,7 @@ The glyph output is a fallback. It is readable for simple expressions but cannot
 ## How it works
 
 ```
-input pane --(debounced edits)--> Node process (MathJax 4: TeX -> SVG, with line breaking)
+input pane --(debounced edits)--> Node process (MathJax 4 or Typst: source -> SVG, with line breaking)
                                        |
                                        v   resvg: SVG -> PNG at the pane's pixel width
                                   PNG file
@@ -245,6 +265,10 @@ Sixel is not used. Under tmux it did not work reliably, and the kitty protocol i
 - The kitty backend sends the image as a file path, so Neovim and the terminal must be on the same machine
   (it does not work over SSH).
 - One preview at a time.
+- Typst has no line breaking for display equations. A single long formula is set as inline math to wrap it; aligned
+  or multi-line ones, and wide fractions or matrices, are shrunk to the pane width instead. A line that is still
+  too wide after wrapping is cut off.
+- Importing a Typst package (`#import "@preview/..."`) downloads it on first use.
 - Only MathJax's TeX math input with the `ams` package is loaded. Other TeX packages (for example
   `physics` or `mhchem`) are not enabled.
 - Positions for MathJax errors are approximate, because MathJax does not report them.
@@ -254,7 +278,8 @@ Sixel is not used. Under tmux it did not work reliably, and the kitty protocol i
 ```
 lua/scratchmath/init.lua   the plugin
 plugin/scratchmath.lua     the :ScratchMath command and default keymaps
-syntax/scratchmath.vim     highlighting for the input pane
-node/render.mjs            the MathJax renderer process
+syntax/scratchmath.vim     highlighting for LaTeX input
+syntax/scratchmath_typst.vim   highlighting for Typst input
+node/render.mjs            the renderer process (MathJax and Typst)
 doc/scratchmath.txt        :help scratchmath
 ```

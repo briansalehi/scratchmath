@@ -1,9 +1,10 @@
--- scratchmath: type LaTeX in one float, see it rendered (as block/braille glyphs) in another.
+-- scratchmath: type LaTeX or Typst math in one float, see it rendered (as block/braille glyphs) in another.
 local M = {}
 
 local root = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':h:h:h')
 
 M.config = {
+  syntax = 'latex',     -- 'latex' | 'typst': input language, unless the source buffer is a TeX or Typst file
   filetype = 'scratchmath', -- filetype of the input pane ('tex' gives stock TeX highlighting, which flags ^ and _)
   backend = 'auto',     -- 'auto' | 'kitty' (real images, kitty graphics protocol) | 'glyph' (braille/blocks)
   scale = 1.3,          -- kitty backend: math size relative to your font size
@@ -19,6 +20,7 @@ M.config = {
     line = '<leader>MM',      -- render the current line
     visual = '<leader>M',     -- visual mode: render the selection
     open = '<leader>Mo',      -- toggle the empty panes
+    syntax = '<Tab>',         -- input pane, normal mode: switch between LaTeX and Typst
   },
   border = 'rounded',
   debounce = 120,       -- ms
@@ -36,9 +38,16 @@ M.config = {
 
 local DOTS = { braille = { 2, 4 }, quad = { 2, 2 }, half = { 1, 2 } }
 
+-- input languages; vim = syntax file, ft = filetypes of source buffers that select it
+local SYNTAX = {
+  latex = { title = ' LaTeX ', vim = 'scratchmath', comment = '%% %s', ft = { tex = true, plaintex = true, latex = true } },
+  typst = { title = ' Typst ', vim = 'scratchmath_typst', comment = '// %s', ft = { typst = true } },
+}
+
 local ns = vim.api.nvim_create_namespace('scratchmath')
 vim.diagnostic.config({ virtual_text = false, virtual_lines = true, underline = true, signs = false }, ns)
 
+-- S.syntax: language of the open panes. S.good: the preview shows an earlier state of the current input
 local S = { seq = 0, pending = {}, buf = {}, win = {}, timer = nil, job = nil, tmp = nil, out = '' }
 
 local function valid(w) return w and vim.api.nvim_win_is_valid(w) end
@@ -66,7 +75,7 @@ local function ensure_job()
   S.tmp = S.tmp or vim.fn.tempname()
   vim.fn.mkdir(S.tmp, 'p')
   S.out = ''
-  S.job = vim.fn.jobstart({ M.config.node, root .. '/node/render.mjs' }, {
+  S.job = vim.fn.jobstart({ M.config.node, root .. '/node/render.mjs', S.syntax or M.config.syntax }, {
     cwd = root,
     pty = false,
     on_stdout = function(_, data)
@@ -179,7 +188,7 @@ local function kitty_place(png, w, h)
   S.shown = true
 end
 
--- ---------------------------------------------------------------- diagnostics (MathJax parse errors)
+-- ---------------------------------------------------------------- diagnostics (parse errors)
 
 local function set_diag(msg, lines)
   local b = S.buf.input
@@ -202,10 +211,29 @@ local function set_diag(msg, lines)
     severity = vim.diagnostic.severity.ERROR, source = 'MathJax', message = msg } })
 end
 
+-- Typst reports positions, with columns in codepoints
+local function set_typst_diags(diags, lines)
+  local b = S.buf.input
+  if not b or not vim.api.nvim_buf_is_valid(b) then return end
+  local function byte(l, col) return vim.str_byteindex(lines[l + 1] or '', 'utf-32', col, false) end
+  local out = {}
+  for _, d in ipairs(diags) do
+    local e = { lnum = math.max(0, #lines - 1), col = 0, severity = vim.diagnostic.severity.ERROR,
+      source = 'Typst', message = d.message }
+    if d.lnum then
+      e.lnum, e.col = d.lnum, byte(d.lnum, d.col)
+      if d.end_lnum < #lines then e.end_lnum, e.end_col = d.end_lnum, byte(d.end_lnum, d.end_col) end
+    end
+    out[#out + 1] = e
+  end
+  vim.diagnostic.set(ns, b, out)
+end
+
 -- ---------------------------------------------------------------- preview output
 
 local function preview_write(text, hl)
   kitty_delete()
+  S.last = nil -- or FocusGained would draw the old image over the text
   local b = S.buf.preview
   if not b or not vim.api.nvim_buf_is_valid(b) then return end
   text = text:gsub('\r?\n$', ''):gsub('\r?\n', '\r\n')
@@ -327,6 +355,7 @@ local function render_now()
   local tex = table.concat(lines, '\n')
   if vim.trim(tex) == '' then
     S.seq = S.seq + 1
+    S.good = false
     set_diag(nil, lines)
     preview_write('')
     return
@@ -343,12 +372,21 @@ local function render_now()
   local id = S.seq
   S.pending[id] = function(msg)
     if id ~= S.seq then return end
-    if msg.ok then set_diag(msg.diag, lines); show_png(msg.png, msg.w, msg.h, id)
-    else preview_write(msg.error or 'render error', '\27[31m') end
+    if msg.ok then
+      S.good = true
+      set_diag(msg.diag, lines)
+      show_png(msg.png, msg.w, msg.h, id)
+    elseif msg.diags then -- Typst draws nothing on an error: keep the last image while the user is typing
+      set_typst_diags(msg.diags, lines)
+      if not S.good then preview_write(msg.error, '\27[31m') end
+    else
+      set_diag(nil, lines)
+      preview_write(msg.error or 'render error', '\27[31m')
+    end
   end
   local width_cols = vim.api.nvim_win_get_width(S.win.preview)
   vim.fn.chansend(S.job, vim.json.encode({
-    id = id, tex = tex, width = math.floor(width_cols * unit), ex = ex, color = color(), zoom = zoom, bold = bold,
+    id = id, syntax = S.syntax, tex = tex, width = math.floor(width_cols * unit), ex = ex, color = color(), zoom = zoom, bold = bold,
     out = S.tmp .. '/' .. id .. '.png',
   }) .. '\n')
   -- old PNGs: keep only the last few
@@ -365,8 +403,10 @@ end
 -- ---------------------------------------------------------------- input text / selections
 
 -- `$x$`, `$$x$$`, `\(x\)` and `\[x\]` -> `x`, so math can be taken straight out of a .tex file
+-- (Typst has only `$x$`)
 local function strip_delims(t)
   t = vim.trim(t)
+  if S.syntax == 'typst' then return vim.trim(t:match('^%$(.-)%$$') or t) end
   for _, pat in ipairs({ '^%$%$(.-)%$%$$', '^%$(.-)%$$', '^\\%((.-)\\%)$', '^\\%[(.-)\\%]$' }) do
     local inner = t:match(pat)
     if inner then return vim.trim(inner) end
@@ -377,6 +417,40 @@ end
 local function set_text(text)
   if not (S.buf.input and vim.api.nvim_buf_is_valid(S.buf.input)) then return end
   vim.api.nvim_buf_set_lines(S.buf.input, 0, -1, false, vim.split(strip_delims(text), '\n', { plain = true }))
+  S.good = false
+  schedule_render()
+end
+
+-- ---------------------------------------------------------------- input language
+
+-- the language that the current buffer's filetype stands for, if any
+local function detect_syntax()
+  local b = vim.api.nvim_get_current_buf()
+  if b == S.buf.input then return end
+  for name, s in pairs(SYNTAX) do
+    if s.ft[vim.bo[b].filetype] then return name end
+  end
+end
+
+local function apply_syntax(name)
+  S.syntax = name
+  S.good = false
+  local b, s = S.buf.input, SYNTAX[name]
+  vim.bo[b].syntax = s.vim
+  vim.bo[b].commentstring = s.comment
+  if valid(S.win.input) then vim.api.nvim_win_set_config(S.win.input, { title = s.title, title_pos = 'center' }) end
+end
+
+--- set the input language of the open panes: 'latex' | 'typst', or nil for the other one. The text is not translated.
+function M.set_syntax(name)
+  if not M.is_open() then return end
+  name = name or (S.syntax == 'latex' and 'typst' or 'latex')
+  if not SYNTAX[name] then
+    vim.notify('scratchmath: unknown syntax ' .. tostring(name), vim.log.levels.ERROR)
+    return
+  end
+  if name == S.syntax then return end
+  apply_syntax(name)
   schedule_render()
 end
 
@@ -432,22 +506,29 @@ function M.close()
   if S.back and valid(S.back) then vim.api.nvim_set_current_win(S.back) end
 end
 
+--- opts.text: initial input. opts.syntax: its language; default: by the current buffer's filetype
 function M.open(opts)
   opts = opts or {}
+  local syntax = opts.syntax or detect_syntax()
   if M.is_open() then
+    if syntax and (opts.text or opts.syntax) then M.set_syntax(syntax) end
     if opts.text then set_text(opts.text) end
     vim.api.nvim_set_current_win(S.win.input)
     return
   end
   local c = M.config
+  syntax = syntax or c.syntax
+  if not SYNTAX[syntax] then
+    vim.notify('scratchmath: unknown syntax ' .. tostring(syntax), vim.log.levels.ERROR)
+    return
+  end
   S.back = vim.api.nvim_get_current_win()
   S.offset = nil
   local li, lp = layout()
 
   S.buf.input = vim.api.nvim_create_buf(false, true)
   vim.bo[S.buf.input].filetype = c.filetype
-  vim.bo[S.buf.input].syntax = 'scratchmath'
-  vim.bo[S.buf.input].commentstring = '%% %s'
+  apply_syntax(syntax)
   vim.bo[S.buf.input].bufhidden = 'wipe'
   S.buf.preview = vim.api.nvim_create_buf(false, true)
   S.chan = vim.api.nvim_open_term(S.buf.preview, {})
@@ -455,7 +536,7 @@ function M.open(opts)
   S.win.preview = vim.api.nvim_open_win(S.buf.preview, false, vim.tbl_extend('force', lp,
     { style = 'minimal', border = c.border, title = ' Preview ', title_pos = 'center', focusable = false }))
   S.win.input = vim.api.nvim_open_win(S.buf.input, true, vim.tbl_extend('force', li,
-    { style = 'minimal', border = c.border, title = ' LaTeX ', title_pos = 'center' }))
+    { style = 'minimal', border = c.border, title = SYNTAX[syntax].title, title_pos = 'center' }))
   vim.wo[S.win.input].wrap = true
   vim.wo[S.win.input].linebreak = true
 
@@ -470,6 +551,7 @@ function M.open(opts)
       local a, b = layout()
       vim.api.nvim_win_set_config(S.win.input, a)
       vim.api.nvim_win_set_config(S.win.preview, b)
+      S.good = false -- an image laid out for the old size is not worth keeping
       schedule_render()
     end,
   })
@@ -488,8 +570,13 @@ function M.open(opts)
   })
   vim.keymap.set('n', 'q', M.close, { buffer = S.buf.input, desc = 'Close scratchmath' })
 
+  local sk = c.keymaps and c.keymaps.syntax
+  if sk then
+    vim.keymap.set('n', sk, function() M.set_syntax() end, { buffer = S.buf.input, desc = 'ScratchMath: switch LaTeX/Typst' })
+  end
+
   S.install_error = nil -- reopening retries a failed install
-  if ensure_deps() then ensure_job() end -- warm up MathJax while the user starts typing
+  if ensure_deps() then ensure_job() end -- warm up the renderer while the user starts typing
   if opts.text then
     set_text(opts.text)
     if c.focus == 'source' and valid(S.back) then vim.api.nvim_set_current_win(S.back)

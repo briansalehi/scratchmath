@@ -9,10 +9,12 @@ vim.api.nvim_create_user_command('ScratchMath', function(a)
   end
   local act = a.args ~= '' and a.args or 'toggle'
   if act == 'open' or act == 'close' or act == 'toggle' or act == 'install' then sm[act]()
+  elseif act == 'latex' or act == 'typst' then -- switch the open panes, or open them in that language
+    if sm.is_open() then sm.set_syntax(act) else sm.open({ syntax = act }) end
   else vim.notify('ScratchMath: unknown action ' .. act, vim.log.levels.ERROR) end
 end, {
   nargs = '?', range = true,
-  complete = function() return { 'open', 'close', 'toggle', 'install' } end,
+  complete = function() return { 'open', 'close', 'toggle', 'install', 'latex', 'typst' } end,
 })
 
 -- default keymaps, unless the user configures them through setup()

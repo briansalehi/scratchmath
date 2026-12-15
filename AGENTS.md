@@ -1,6 +1,6 @@
 # scratchmath — agent guide
 
-A Neovim plugin: type LaTeX in a small floating pane and see it typeset, live, in a second floating
+A Neovim plugin: type LaTeX or Typst math in a small floating pane and see it typeset, live, in a second floating
 pane. Text from any buffer can be sent to it with an operator, a visual selection, or a range.
 User-facing docs are `README.md` and `doc/scratchmath.txt`; this file is for whoever changes the code.
 
@@ -9,11 +9,12 @@ User-facing docs are `README.md` and `doc/scratchmath.txt`; this file is for who
 ```
 lua/scratchmath/init.lua   the whole plugin (config, layout, rendering, backends, keymaps, diagnostics)
 plugin/scratchmath.lua     :ScratchMath command (with range) + default keymaps when setup() was never called
-syntax/scratchmath.vim     highlighting for the input pane (everything is math mode)
-node/render.mjs            persistent MathJax 4 renderer process: TeX -> SVG -> PNG
+syntax/scratchmath.vim     highlighting for LaTeX input (everything is math mode)
+syntax/scratchmath_typst.vim   the same for Typst input
+node/render.mjs            persistent renderer process: TeX (MathJax 4) or Typst -> SVG -> PNG
 doc/scratchmath.txt        :help scratchmath
 README.md                  user manual
-package.json, package-lock.json   deps: @mathjax/src, @resvg/resvg-js (node_modules is git-ignored)
+package.json, package-lock.json   deps: @mathjax/src, @myriaddreamin/typst-ts-node-compiler, @resvg/resvg-js (node_modules is git-ignored)
 ```
 
 ## How it works
@@ -22,11 +23,13 @@ package.json, package-lock.json   deps: @mathjax/src, @resvg/resvg-js (node_modu
    that is a terminal buffer (`nvim_open_term`), used for text output and errors.
 2. `TextChanged/TextChangedI` → `schedule_render()` debounces → `render_now()` sends one JSON line to the
    node process (`vim.fn.jobstart`, `pty = false`).
-3. `node/render.mjs` reads `{id, tex, width, ex, color, zoom, bold, out}` lines and answers
-   `{id, ok, png, w, h, diag}` or `{id, ok:false, error}`. MathJax lays the formula out for `width` px with
+3. `node/render.mjs` reads `{id, syntax, tex, width, ex, color, zoom, bold, out}` lines and answers
+   `{id, ok, png, w, h, diag}` or `{id, ok:false, error, diags}`. Each engine is loaded on first use; argv names the
+   one to warm up. MathJax lays the formula out for `width` px with
    automatic line breaking (`displayOverflow: 'linebreak'`, `containerWidth`), resvg rasterises to `out`.
    `diag` is a parse-error message (MathJax does not throw: it emits `data-mjx-error`, or red `mtext` for an
-   undefined command).
+   undefined command). `diags` are Typst errors with positions relative to the user's text.
+   Typst: the text is wrapped in `$ … $` inside a small document built in `loadTypst()`.
 4. The Lua side drops stale responses (`id ~= S.seq`), turns `diag` into `vim.diagnostic` entries
    (namespace `scratchmath`), then shows the PNG through one of two backends:
    - **kitty**: `nvim_ui_send` writes a kitty-graphics-protocol sequence (`a=T,f=100,t=f`, file path,
@@ -58,6 +61,13 @@ package.json, package-lock.json   deps: @mathjax/src, @resvg/resvg-js (node_modu
 - **The stock `tex` filetype flags `^`/`_` as errors** outside math mode, so the input pane has its own
   filetype and syntax file. `filetype` is configurable.
 - `:set rtp+=` after startup does not source `plugin/`; use `:runtime plugin/scratchmath.lua`.
+- **resvg loads all system fonts per image by default (over 100 ms).** `writePng()` enables that only when the SVG
+  contains `<text>`, which MathJax emits for characters missing from its font. Do not turn it off entirely.
+- **Typst (package 0.7.0, compiler 0.14.2):** use `plainSvg()`, not `svg()`, which relies on CSS that resvg gets
+  wrong. Errors have a range only when the source is added with `addSource` and compiled by `mainFilePath`.
+  Columns are codepoints. Display equations never wrap, hence the inline fallback and the shrinking.
+- **Typst draws nothing on an error**, and half-typed input is nearly always an error, so the preview keeps the
+  last image (`S.good`). Anything that replaces the input or the layout must reset `S.good`.
 - `noerrors` is not a MathJax 4 package; only `ams` is loaded.
 - **Dependencies are checked by version, not by file time** (`deps_ok()`): every release bumps the version in
   `package-lock.json`, which would otherwise trigger a reinstall. A failed install is not retried until the
@@ -71,10 +81,13 @@ package.json, package-lock.json   deps: @mathjax/src, @resvg/resvg-js (node_modu
 rename or remove an option, update **all three**: that table, the `README.md` Configuration block, and
 `doc/scratchmath.txt`.
 
+Input language: `S.syntax` for the open panes, chosen by `detect_syntax()` (source filetype), else `config.syntax`;
+per-language data is in the `SYNTAX` table.
+
 Layout options: `position` (`right|left` stack the panes; `top|bottom` put them side by side), `size`,
 `input_size` (fraction if <= 1, absolute inner cells if > 1), `border`, `focus`. Selection entry points:
 `M.operator(kind)` (operatorfunc), `M.visual()`, and `M.open({text=...})`; `strip_delims()` removes
-`$..$`, `$$..$$`, `\(..\)`, `\[..\]` around the whole text.
+`$..$`, `$$..$$`, `\(..\)`, `\[..\]` (Typst: only `$..$`) around the whole text.
 
 ## Development and testing
 
@@ -102,6 +115,8 @@ Renderer in isolation:
 ```
 echo '{"id":1,"tex":"\\frac{a}{b}","width":300,"ex":6,"color":"#ffffff","zoom":1,"bold":0,"out":"/tmp/x.png"}' | node node/render.mjs
 ```
+
+Add `"syntax":"typst"` for Typst.
 
 Put scratch files in the session scratchpad, not in the repo or `/tmp`.
 
