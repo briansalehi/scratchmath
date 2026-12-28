@@ -76,12 +76,14 @@ Also set `set -g focus-events on`, so the image is hidden when you switch tmux w
 | Keys | Does |
 |---|---|
 | `<leader>Mo` | Toggle the empty panes. You start typing math in insert mode. |
+| `<leader>Mw` | Toggle between the docked edge layout and centered layout (live when open). |
 | `<leader>M{motion}` | Render the text covered by a motion: `<leader>Map` (paragraph), `<leader>Miw` (word), `<leader>Mi(` (inside parentheses), `<leader>M3j` (this line and three below), ... |
 | `<leader>MM` | Render the current line. |
 | `<leader>M` in visual mode | Render the selection (`v`, `V`, or block). |
 | `:ScratchMath` | Toggle. Also `:ScratchMath open` and `:ScratchMath close`. |
 | `:'<,'>ScratchMath` | Render the lines of a range. |
 | `:ScratchMath typst`, `:ScratchMath latex` | Switch the open panes to that language, or open them in it. |
+| `:ScratchMath position` | Toggle between the centered and docked layout (also `center`, `right`, `left`, `top`, `bottom`). |
 | `:ScratchMath install` | Install or repair the Node dependencies. |
 
 Math delimiters are removed for you. A selection that is wrapped in `$…$`, `$$…$$`,
@@ -149,10 +151,16 @@ require('scratchmath').setup({
   -- Layout
   position   = 'right',  -- 'right' | 'left' (panes stacked vertically)
                          -- 'top'   | 'bottom' (panes side by side)
+                         -- 'center' (centered floating stack)
   size       = 0.25,     -- size of the pane group. A fraction of the editor width (right/left)
                          -- or height (top/bottom); a number > 1 is an absolute size in cells.
+  center     = {         -- dimensions when position = 'center'
+    width     = 0.7,     -- fraction of editor width (<= 1) or columns (> 1)
+    max_width = 110,     -- maximum inner width in columns
+    height    = 0.8,     -- fraction of editor height (<= 1) or lines (> 1)
+  },
   input_size = nil,      -- size of the input pane inside the group: a fraction (<= 1) or absolute
-                         -- cells (> 1). Default: 6 rows (right/left), 0.4 of the width (top/bottom).
+                         -- cells (> 1). Default: 6 rows (right/left/center), 0.4 of the width (top/bottom).
   border     = 'rounded',-- any 'winborder' style, or 'none'
   focus      = 'source', -- cursor after opening from a selection: 'source' | 'input'
 
@@ -162,6 +170,7 @@ require('scratchmath').setup({
     line     = '<leader>MM',   -- current line
     visual   = '<leader>M',    -- visual selection
     open     = '<leader>Mo',   -- toggle empty panes
+    position = '<leader>Mw',   -- toggle centered/docked layout (live when open)
     syntax   = '<Tab>',        -- in the input pane: switch between LaTeX and Typst
   },
 
@@ -205,8 +214,9 @@ require('scratchmath').setup({ keymaps = { operator = '<leader>tm', line = '<lea
 ```
 
 Without a `setup()` call the defaults apply, including the keymaps. You can also bind your own
-keys to the public functions: `require('scratchmath').open({ text = '...', syntax = 'typst' })`,
-`.close()`, `.toggle()`, `.set_syntax('typst')` (no argument: the other language), `.visual()`, and `.operator(kind)`.
+keys to the public functions: `require('scratchmath').open({ text = '...', syntax = 'typst', position = 'center' })`,
+`.close()`, `.toggle()`, `.set_syntax('typst')` (no argument: the other language),
+`.set_position('center')` (no argument: toggle centered/docked), `.visual()`, and `.operator(kind)`.
 
 ## Output backends
 

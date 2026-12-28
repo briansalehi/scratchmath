@@ -9,17 +9,23 @@ M.config = {
   backend = 'auto',     -- 'auto' | 'kitty' (real images, kitty graphics protocol) | 'glyph' (braille/blocks)
   scale = 1.3,          -- kitty backend: math size relative to your font size
   cell = nil,           -- kitty backend: override cell size in pixels, e.g. { 10, 22 }
-  position = 'right',   -- 'right' | 'left' (panes stacked) | 'top' | 'bottom' (panes side by side)
+  position = 'right',   -- 'right' | 'left' (panes stacked) | 'top' | 'bottom' (side by side) | 'center' (centered, stacked)
   size = 0.25,          -- extent of the pane group: fraction of editor width (right/left) or height (top/bottom);
                         -- a number > 1 is an absolute size in cells
+  center = {            -- dimensions when position = 'center'
+    width = 0.7,        -- fraction of editor width (<= 1), or columns (> 1)
+    max_width = 110,    -- maximum inner width in columns
+    height = 0.8,       -- fraction of editor height (<= 1), or lines (> 1)
+  },
   input_size = nil,     -- input pane share of the group: fraction (<= 1) or absolute cells (> 1).
-                        -- default: 6 rows (right/left), 0.4 of the width (top/bottom)
+                        -- default: 6 rows (right/left/center), 0.4 of the width (top/bottom)
   focus = 'source',      -- after opening from a selection: 'input' (edit it) or 'source' (stay where you were)
   keymaps = {           -- set to false to define none; set any single key to false/nil to skip it
     operator = '<leader>M',   -- <leader>M{motion}: render the text covered by the motion (ap, iw, i$, ...)
     line = '<leader>MM',      -- render the current line
     visual = '<leader>M',     -- visual mode: render the selection
     open = '<leader>Mo',      -- toggle the empty panes
+    position = '<leader>Mw',  -- toggle between centered and docked layout (live when open)
     syntax = '<Tab>',         -- input pane, normal mode: switch between LaTeX and Typst
   },
   border = 'rounded',
@@ -43,6 +49,8 @@ local SYNTAX = {
   latex = { title = ' LaTeX ', vim = 'scratchmath', comment = '%% %s', ft = { tex = true, plaintex = true, latex = true } },
   typst = { title = ' Typst ', vim = 'scratchmath_typst', comment = '// %s', ft = { typst = true } },
 }
+
+local POSITIONS = { right = true, left = true, top = true, bottom = true, center = true }
 
 local ns = vim.api.nvim_create_namespace('scratchmath')
 vim.diagnostic.config({ virtual_text = false, virtual_lines = true, underline = true, signs = false }, ns)
@@ -456,6 +464,15 @@ end
 
 -- ---------------------------------------------------------------- layout / lifecycle
 
+local function active_position()
+  return S.position or M.config.position
+end
+
+local function docked_position()
+  if S.docked then return S.docked end
+  return M.config.position ~= 'center' and M.config.position or 'right'
+end
+
 local function layout()
   local c = M.config
   local cols = vim.o.columns
@@ -470,9 +487,19 @@ local function layout()
     return math.floor(v) + pad
   end
   local function clamp(v, lo, hi) return math.max(lo, math.min(v, hi)) end
-  local pos = c.position
+  local pos = active_position()
   local i, p
-  if pos == 'left' or pos == 'right' then
+  if pos == 'center' then
+    local ctr = c.center or {}
+    local max_ow = ctr.max_width and (math.floor(ctr.max_width) + pad) or cols
+    local ow = clamp(math.min(outer(ctr.width or 0.7, cols), max_ow), 12 + pad, cols)
+    local oh = clamp(outer(ctr.height or 0.8, avail), 5 + 2 * pad, avail)
+    local oh1 = clamp(outer(c.input_size or 6, oh), 2 + pad, oh - (3 + pad))
+    local col = math.floor((cols - ow) / 2)
+    local row = top + math.floor((avail - oh) / 2)
+    i = { relative = 'editor', row = row, col = col, width = ow - pad, height = oh1 - pad }
+    p = { relative = 'editor', row = row + oh1, col = col, width = ow - pad, height = math.max(1, oh - oh1 - pad) }
+  elseif pos == 'left' or pos == 'right' then
     local ow = clamp(outer(c.size, cols), 12 + pad, cols - 10)
     local oh1 = clamp(outer(c.input_size or 6, avail), 2 + pad, avail - (3 + pad))
     local col = pos == 'right' and (cols - ow) or 0
@@ -486,6 +513,41 @@ local function layout()
     p = { relative = 'editor', row = row, col = ow1, width = cols - ow1 - pad, height = oh - pad }
   end
   return i, p
+end
+
+local function relayout(immediate)
+  if not M.is_open() then return end
+  S.offset = nil
+  kitty_delete()
+  S.last = nil
+  S.good = false -- an image laid out for the old size is not worth keeping
+  local a, b = layout()
+  vim.api.nvim_win_set_config(S.win.input, a)
+  vim.api.nvim_win_set_config(S.win.preview, b)
+  if immediate then
+    if S.timer then S.timer:stop() end
+    render_now()
+  else
+    schedule_render()
+  end
+end
+
+--- set the pane layout position ('right' | 'left' | 'top' | 'bottom' | 'center'),
+--- or nil to toggle between 'center' and the docked position. Relayouts live when open.
+function M.set_position(pos)
+  pos = pos or (active_position() == 'center' and docked_position() or 'center')
+  if not POSITIONS[pos] then
+    vim.notify('scratchmath: unknown position ' .. tostring(pos), vim.log.levels.ERROR)
+    return
+  end
+  if pos ~= 'center' then S.docked = pos end
+  if pos == active_position() then return end
+  S.position = pos
+  if M.is_open() then
+    relayout(true)
+  else
+    vim.notify('scratchmath: position ' .. pos, vim.log.levels.INFO)
+  end
 end
 
 function M.is_open() return valid(S.win.input) end
@@ -506,11 +568,21 @@ function M.close()
   if S.back and valid(S.back) then vim.api.nvim_set_current_win(S.back) end
 end
 
---- opts.text: initial input. opts.syntax: its language; default: by the current buffer's filetype
+--- opts.text: initial input. opts.syntax: its language; default: by the current buffer's filetype.
+--- opts.position: override layout position ('right'|'left'|'top'|'bottom'|'center').
 function M.open(opts)
   opts = opts or {}
+  if opts.position then
+    if not POSITIONS[opts.position] then
+      vim.notify('scratchmath: unknown position ' .. tostring(opts.position), vim.log.levels.ERROR)
+      return
+    end
+    if opts.position ~= 'center' then S.docked = opts.position end
+    S.position = opts.position
+  end
   local syntax = opts.syntax or detect_syntax()
   if M.is_open() then
+    if opts.position then relayout(true) end
     if syntax and (opts.text or opts.syntax) then M.set_syntax(syntax) end
     if opts.text then set_text(opts.text) end
     vim.api.nvim_set_current_win(S.win.input)
@@ -545,15 +617,7 @@ function M.open(opts)
     group = S.aug, buffer = S.buf.input, callback = schedule_render,
   })
   vim.api.nvim_create_autocmd('VimResized', {
-    group = S.aug, callback = function()
-      if not M.is_open() then return end
-      S.offset = nil
-      local a, b = layout()
-      vim.api.nvim_win_set_config(S.win.input, a)
-      vim.api.nvim_win_set_config(S.win.preview, b)
-      S.good = false -- an image laid out for the old size is not worth keeping
-      schedule_render()
-    end,
+    group = S.aug, callback = function() relayout(false) end,
   })
   vim.api.nvim_create_autocmd('FocusLost', { group = S.aug, callback = kitty_delete })
   vim.api.nvim_create_autocmd('FocusGained', {
@@ -624,10 +688,12 @@ local function map_keys()
   map('n', k.line, op('g@_'), 'render line', true)
   map('x', k.visual, M.visual, 'render selection')
   map('n', k.open, M.toggle, 'toggle')
+  map('n', k.position, function() M.set_position() end, 'toggle centered/docked layout')
 end
 
 function M.setup(opts)
   M.config = vim.tbl_deep_extend('force', M.config, opts or {})
+  S.position, S.docked = nil, nil
   S.configured = true
   map_keys()
 end

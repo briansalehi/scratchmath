@@ -84,8 +84,11 @@ rename or remove an option, update **all three**: that table, the `README.md` Co
 Input language: `S.syntax` for the open panes, chosen by `detect_syntax()` (source filetype), else `config.syntax`;
 per-language data is in the `SYNTAX` table.
 
-Layout options: `position` (`right|left` stack the panes; `top|bottom` put them side by side), `size`,
-`input_size` (fraction if <= 1, absolute inner cells if > 1), `border`, `focus`. Selection entry points:
+Layout options: `position` (`right|left` stack the panes; `top|bottom` put them side by side; `center`
+stacks them in a centered float sized by `center = { width, max_width, height }`), `size`, `center`,
+`input_size` (fraction if <= 1, absolute inner cells if > 1), `border`, `focus`. `M.set_position(pos)`
+switches position live when open or sets it for the next open (with `nil`, toggles between `center` and
+the docked position). Selection entry points:
 `M.operator(kind)` (operatorfunc), `M.visual()`, and `M.open({text=...})`; `strip_delims()` removes
 `$..$`, `$$..$$`, `\(..\)`, `\[..\]` (Typst: only `$..$`) around the whole text.
 
